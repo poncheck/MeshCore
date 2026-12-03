@@ -305,6 +305,14 @@ static void truma_auth_save_users() {
 // via ACL) and the USB serial path (always implicitly Admin, since USB
 // access means physical access to the device).
 static bool truma_dispatch_command(trumaauth::AccessLevel level, const char* command, char* reply) {
+  if (strcmp(command, "truma help") == 0) {
+    if (level == trumaauth::AccessLevel::Admin) {
+      strcpy(reply, "truma: status raw adduser deluser listusers help | victron: status");
+    } else {
+      strcpy(reply, "truma: status raw help | victron: status");
+    }
+    return true;
+  }
   if (strcmp(command, "truma status") == 0) {
     if (!truma_have_status) {
       strcpy(reply, "no data yet (check wiring)");
@@ -1017,6 +1025,16 @@ void setup() {
   truma_lin_begin();
   truma_victron_begin();
 
+#ifdef DISPLAY_CLASS
+  if (display.begin()) {
+    display.startFrame();
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.print("Truma-Victron");
+    display.endFrame();
+  }
+#endif
+
   the_mesh.showWelcome();
 
   // send out initial Advertisement to the mesh
@@ -1039,6 +1057,39 @@ void loop() {
       the_mesh.broadcastToAuthorized(alert_text);
     }
   }
+
+#ifdef DISPLAY_CLASS
+  static uint32_t last_display_render = 0;
+  if (millis() - last_display_render > 1000) {
+    last_display_render = millis();
+    display.startFrame();
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.print("Truma-Victron");
+
+    char line[32];
+    snprintf(line, sizeof(line), "LIN f=%lu cs=%lu p=%lu",
+             (unsigned long)truma_frames_seen, (unsigned long)truma_checksum_errors,
+             (unsigned long)truma_parity_errors);
+    display.setCursor(0, 12);
+    display.print(line);
+
+    const auto &shunt = VictronScanner::getShunt();
+    const auto &solar = VictronScanner::getSolar();
+    snprintf(line, sizeof(line), "VE shunt=%s solar=%s",
+             (truma_victron_configured && shunt.fresh) ? "ok" : "--",
+             (truma_victron_configured && solar.fresh) ? "ok" : "--");
+    display.setCursor(0, 24);
+    display.print(line);
+
+    snprintf(line, sizeof(line), "ACL admin+%u users",
+             (unsigned)truma_acl.user_count());
+    display.setCursor(0, 36);
+    display.print(line);
+
+    display.endFrame();
+  }
+#endif
 
   rtc_clock.tick();
 #ifdef HAS_EXTERNAL_WATCHDOG
