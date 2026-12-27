@@ -153,6 +153,23 @@ static void truma_lin_poll() {
 
 constexpr uint32_t TRUMA_VICTRON_POLL_INTERVAL_MS = 10UL * 60UL * 1000UL; // 10 minutes, per explicit request
 
+// Periodic unprompted report: every N minutes the current `victron status`
+// line is sent as a direct message to the admin + every ACL user (same
+// delivery path as the low-voltage alert -- private DMs, never the Public
+// channel). Skipped when neither device has fresh data, so a T3 out of BLE
+// range doesn't spam "no data". 0 disables. Override in platformio.local.ini.
+#ifndef TRUMA_VICTRON_REPORT_INTERVAL_MIN
+  #define TRUMA_VICTRON_REPORT_INTERVAL_MIN 60
+#endif
+static uint32_t truma_victron_last_report_millis = 0;
+
+// Periodic flood advert interval (hours); 0 disables. Boot advert is
+// separate (ENABLE_ADVERT_ON_BOOT).
+#ifndef TRUMA_ADVERT_INTERVAL_HOURS
+  #define TRUMA_ADVERT_INTERVAL_HOURS 12
+#endif
+static bool truma_victron_first_report_done = false;
+
 static bool truma_victron_configured = false;
 static trumavictronalert::LowVoltageLatch truma_shunt_voltage_latch;
 static trumavictronalert::LowVoltageLatch truma_solar_voltage_latch;
@@ -199,8 +216,9 @@ static void truma_format_victron_status(char *reply, size_t reply_cap) {
 
   char shunt_part[80];
   if (shunt.fresh && shunt.shunt.voltage.has_value()) {
-    snprintf(shunt_part, sizeof(shunt_part), "shunt %.2fV soc=%s%%",
+    snprintf(shunt_part, sizeof(shunt_part), "shunt %.2fV %sA soc=%s%%",
              *shunt.shunt.voltage,
+             shunt.shunt.current.has_value() ? String(*shunt.shunt.current, 1).c_str() : "?",
              shunt.shunt.soc.has_value() ? String(*shunt.shunt.soc, 0).c_str() : "?");
   } else {
     snprintf(shunt_part, sizeof(shunt_part), "shunt no data");
@@ -208,9 +226,10 @@ static void truma_format_victron_status(char *reply, size_t reply_cap) {
 
   char solar_part[80];
   if (solar.fresh && solar.solar.battery_voltage.has_value()) {
-    snprintf(solar_part, sizeof(solar_part), "solar %.2fV %sW",
+    snprintf(solar_part, sizeof(solar_part), "solar %.2fV %sW today=%sWh",
              *solar.solar.battery_voltage,
-             solar.solar.solar_power_w.has_value() ? String(*solar.solar.solar_power_w).c_str() : "?");
+             solar.solar.solar_power_w.has_value() ? String(*solar.solar.solar_power_w).c_str() : "?",
+             solar.solar.yield_today_wh.has_value() ? String(*solar.solar.yield_today_wh, 0).c_str() : "?");
   } else {
     snprintf(solar_part, sizeof(solar_part), "solar no data");
   }
@@ -599,7 +618,15 @@ protected:
     Serial.printf("   %s\n", text);
 
     if (strcmp(text, "clock sync") == 0) {  // special text command
-      setClock(sender_timestamp + 1);
+      // ACL-gated: an unauthorized sender could otherwise move our clock
+      // (wrong timestamps on reports; a clock set far back can make
+      // MeshCore reject later traffic as stale). Silent ignore, same as
+      // every other command from a non-ACL sender.
+      if (truma_acl.check(from.id.pub_key) != trumaauth::AccessLevel::None) {
+        setClock(sender_timestamp + 1);
+      } else {
+        Serial.println("   (clock sync from unauthorized sender ignored)");
+      }
       return;
     }
 
@@ -670,7 +697,11 @@ public:
     // defaults
     memset(&_prefs, 0, sizeof(_prefs));
     _prefs.airtime_factor = 1.0;
+#ifdef TRUMA_NODE_NAME
+    StrHelper::strncpy(_prefs.node_name, TRUMA_NODE_NAME, sizeof(_prefs.node_name));  // only used when no saved prefs exist (fresh/erased flash)
+#else
     strcpy(_prefs.node_name, "NONAME");
+#endif
     _prefs.freq = LORA_FREQ;
     _prefs.tx_power_dbm = LORA_TX_POWER;
 
@@ -1057,6 +1088,43 @@ void loop() {
       the_mesh.broadcastToAuthorized(alert_text);
     }
   }
+
+#if TRUMA_ADVERT_INTERVAL_HOURS > 0
+  // Periodic flood advert (boot advert alone isn't enough for a node left
+  // unattended: after a reboot in poor coverage nobody may hear it for
+  // days). Same 12h default as MeshCore repeaters.
+  {
+    static uint32_t last_advert_millis = 0;
+    if (millis() - last_advert_millis >= (uint32_t)TRUMA_ADVERT_INTERVAL_HOURS * 3600UL * 1000UL) {
+      last_advert_millis = millis();
+      Serial.println("Periodic advert (flood)");
+      the_mesh.sendSelfAdvert(0);
+    }
+  }
+#endif
+
+#if TRUMA_VICTRON_REPORT_INTERVAL_MIN > 0
+  // First report ~5 min after boot (gives BLE time to collect readings and
+  // the mesh time to learn paths), then every interval.
+  {
+    const uint32_t interval_ms = (uint32_t)TRUMA_VICTRON_REPORT_INTERVAL_MIN * 60UL * 1000UL;
+    const uint32_t due_ms = truma_victron_first_report_done ? interval_ms : 5UL * 60UL * 1000UL;
+    if (truma_victron_configured && (millis() - truma_victron_last_report_millis) >= due_ms) {
+      truma_victron_last_report_millis = millis();
+      truma_victron_first_report_done = true;
+      if (VictronScanner::getShunt().fresh || VictronScanner::getSolar().fresh) {
+        char report[160];
+        char status[150];
+        truma_format_victron_status(status, sizeof(status));
+        snprintf(report, sizeof(report), "VIC %s", status);
+        Serial.printf("Victron report: %s\n", report);
+        the_mesh.broadcastToAuthorized(report);
+      } else {
+        Serial.println("Victron report skipped: no fresh BLE data");
+      }
+    }
+  }
+#endif
 
 #ifdef DISPLAY_CLASS
   static uint32_t last_display_render = 0;
