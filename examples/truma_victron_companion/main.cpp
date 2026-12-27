@@ -264,6 +264,40 @@ static bool truma_victron_check_alert(char *alert_text, size_t alert_cap) {
 }
 /* ------------------------------------------------------------------------ */
 
+// --- Monotonic clock across reboots --------------------------------------
+// The T3 has no battery-backed RTC: every boot the clock restarts at the
+// same fallback epoch. MeshCore receivers drop an advert whose timestamp is
+// <= the last one seen from that node (replay protection), so the boot
+// advert was always silently discarded. We persist a "clock hint" to SPIFFS
+// (on every advert, clock sync, and every 10 min) and on boot never let the
+// clock be earlier than hint+1. The clock is still wrong by the downtime
+// until a `clock sync`, but it only ever moves forward.
+#define TRUMA_CLOCK_HINT_FILE "/clock_hint"
+constexpr uint32_t TRUMA_CLOCK_HINT_SAVE_INTERVAL_MS = 10UL * 60UL * 1000UL;
+
+static void truma_clock_hint_save(uint32_t t) {
+  File f = SPIFFS.open(TRUMA_CLOCK_HINT_FILE, FILE_WRITE);
+  if (!f) return;
+  f.write((const uint8_t *)&t, sizeof(t));
+  f.close();
+}
+
+static void truma_clock_hint_restore(mesh::RTCClock *rtc) {
+  File f = SPIFFS.open(TRUMA_CLOCK_HINT_FILE, FILE_READ);
+  if (!f) {
+    Serial.println("Clock: no saved hint (first boot)");
+    return;
+  }
+  uint32_t t = 0;
+  bool ok = f.read((uint8_t *)&t, sizeof(t)) == sizeof(t);
+  f.close();
+  if (ok && t + 1 > rtc->getCurrentTime()) {
+    rtc->setCurrentTime(t + 1);
+    Serial.printf("Clock: restored from saved hint (%lu)\n", (unsigned long)(t + 1));
+  }
+}
+/* ------------------------------------------------------------------------ */
+
 // --- Access control -----------------------------------------------------
 // Design per explicit requirement: communication happens over plain chat
 // messages (onMessageRecv), not the separate admin/CLI terminal channel --
@@ -543,6 +577,7 @@ class MyMesh : public BaseChatMesh, ContactVisitor {
     uint32_t curr = getRTCClock()->getCurrentTime();
     if (timestamp > curr) {
       getRTCClock()->setCurrentTime(timestamp);
+      truma_clock_hint_save(timestamp);
       Serial.println("   (OK - clock set!)");
     } else {
       Serial.println("   (ERR: clock cannot go backwards)");
@@ -787,6 +822,7 @@ public:
   void sendSelfAdvert(int delay_millis) {
     auto pkt = createSelfAdvert(_prefs.node_name, _prefs.node_lat, _prefs.node_lon);
     if (pkt) {
+      truma_clock_hint_save(getRTCClock()->getCurrentTime());
       sendFlood(pkt, delay_millis);
     }
   }
@@ -904,6 +940,7 @@ public:
       }
     } else if (strcmp(command, "advert") == 0) {
       auto pkt = createSelfAdvert(_prefs.node_name, _prefs.node_lat, _prefs.node_lon);
+      truma_clock_hint_save(getRTCClock()->getCurrentTime());
       if (pkt) {
         sendZeroHop(pkt);
         Serial.println("   (advert sent, zero hop).");
@@ -919,6 +956,7 @@ public:
     } else if (memcmp(command, "card", 4) == 0) {
       Serial.printf("Hello %s\n", _prefs.node_name);
       auto pkt = createSelfAdvert(_prefs.node_name, _prefs.node_lat, _prefs.node_lon);
+      truma_clock_hint_save(getRTCClock()->getCurrentTime());
       if (pkt) {
         uint8_t len =  pkt->writeTo(tmp_buf);
         releasePacket(pkt);  // undo the obtainNewPacket()
@@ -1052,6 +1090,7 @@ void setup() {
   radio_driver.setParams(the_mesh.getFreqPref(), LORA_BW, LORA_SF, LORA_CR);
   radio_driver.setTxPower(the_mesh.getTxPowerPref());
 
+  truma_clock_hint_restore(the_mesh.getRTCClock());  // before any advert/message is timestamped
   truma_auth_begin();
   truma_lin_begin();
   truma_victron_begin();
@@ -1086,6 +1125,14 @@ void loop() {
     if (truma_victron_check_alert(alert_text, sizeof(alert_text))) {
       Serial.printf("Victron: %s\n", alert_text);
       the_mesh.broadcastToAuthorized(alert_text);
+    }
+  }
+
+  {
+    static uint32_t last_clock_hint_save = 0;
+    if (millis() - last_clock_hint_save >= TRUMA_CLOCK_HINT_SAVE_INTERVAL_MS) {
+      last_clock_hint_save = millis();
+      truma_clock_hint_save(the_mesh.getRTCClock()->getCurrentTime());
     }
   }
 
