@@ -317,17 +317,34 @@ static void truma_clock_hint_restore(mesh::RTCClock *rtc) {
 static trumaauth::AccessControl truma_acl;
 
 static void truma_auth_begin() {
-  const char *admin_hex = TRUMA_ADMIN_PUBKEY_HEX;
-  if (strlen(admin_hex) == trumaauth::KEY_SIZE * 2) {
-    uint8_t admin_key[trumaauth::KEY_SIZE];
-    if (mesh::Utils::fromHex(admin_key, trumaauth::KEY_SIZE, admin_hex)) {
-      truma_acl.set_admin(admin_key);
-      Serial.println("Truma ACL: admin key configured.");
-    } else {
-      Serial.println("Truma ACL: TRUMA_ADMIN_PUBKEY_HEX is not valid hex -- NO admin configured, all messages ignored.");
+  // TRUMA_ADMIN_PUBKEY_HEX: one or more 64-hex pubkeys, comma-separated.
+  // Any malformed entry is skipped (logged); if none is valid, no admin is
+  // configured and every message is ignored (fail closed).
+  const char *p = TRUMA_ADMIN_PUBKEY_HEX;
+  while (*p) {
+    while (*p == ',' || *p == ' ') p++;
+    const char *end = p;
+    while (*end && *end != ',' && *end != ' ') end++;
+    size_t len = (size_t)(end - p);
+    if (len > 0) {
+      char hex[trumaauth::KEY_SIZE * 2 + 1];
+      uint8_t key[trumaauth::KEY_SIZE];
+      if (len == trumaauth::KEY_SIZE * 2) {
+        memcpy(hex, p, len);
+        hex[len] = 0;
+      }
+      if (len == trumaauth::KEY_SIZE * 2 && mesh::Utils::fromHex(key, trumaauth::KEY_SIZE, hex)) {
+        if (!truma_acl.add_admin(key)) Serial.println("Truma ACL: too many admins, extra entry ignored.");
+      } else {
+        Serial.println("Truma ACL: malformed entry in TRUMA_ADMIN_PUBKEY_HEX skipped.");
+      }
     }
+    p = end;
+  }
+  if (truma_acl.has_admin()) {
+    Serial.printf("Truma ACL: %u admin key(s) configured.\n", (unsigned)truma_acl.admin_count());
   } else {
-    Serial.println("Truma ACL: TRUMA_ADMIN_PUBKEY_HEX not set (or wrong length) -- NO admin configured, all messages ignored.");
+    Serial.println("Truma ACL: TRUMA_ADMIN_PUBKEY_HEX not set or invalid -- NO admin configured, all messages ignored.");
   }
 
   // Load persisted user list, if any.
@@ -437,7 +454,7 @@ static bool truma_dispatch_command(trumaauth::AccessLevel level, const char* com
     return true;
   }
   if (strcmp(command, "truma listusers") == 0) {
-    snprintf(reply, 160, "%u user(s) authorized (+ admin)", (unsigned)truma_acl.user_count());
+    snprintf(reply, 160, "%u admin(s), %u user(s) authorized", (unsigned)truma_acl.admin_count(), (unsigned)truma_acl.user_count());
     return true;
   }
 
@@ -836,8 +853,8 @@ public:
   // advertised simply won't receive this, there is no other delivery
   // path.
   void broadcastToAuthorized(const char* text) {
-    if (truma_acl.has_admin()) {
-      sendToPubkeyIfKnownContact(truma_acl.admin_pubkey(), text);
+    for (size_t i = 0; i < truma_acl.admin_count(); i++) {
+      sendToPubkeyIfKnownContact(truma_acl.admin_pubkey(i), text);
     }
     for (size_t i = 0; i < truma_acl.user_count(); i++) {
       sendToPubkeyIfKnownContact(truma_acl.user_pubkey(i), text);
