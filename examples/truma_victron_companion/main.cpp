@@ -45,6 +45,7 @@
 #include "trumalin.hpp"
 #include "trumalivestatus.hpp"
 #include "trumaauth.hpp"
+#include "trumapairing.hpp"
 #include "VictronScanner.h"
 #include "trumavictronalert.hpp"
 
@@ -313,6 +314,9 @@ static void truma_clock_hint_restore(mesh::RTCClock *rtc) {
 #endif
 
 #define TRUMA_USERS_FILE "/truma_users.bin"
+// Admins claimed via the OLED pairing code (see trumapairing.hpp). Compiled-in
+// admins are never written here. Cleared only over USB: `truma resetadmins`.
+#define TRUMA_ADMINS_FILE "/truma_admins.bin"
 
 static trumaauth::AccessControl truma_acl;
 
@@ -341,6 +345,16 @@ static void truma_auth_begin() {
     }
     p = end;
   }
+  if (SPIFFS.exists(TRUMA_ADMINS_FILE)) {
+    File f = SPIFFS.open(TRUMA_ADMINS_FILE, FILE_READ);
+    if (f) {
+      uint8_t key[trumaauth::KEY_SIZE];
+      while (f.read(key, trumaauth::KEY_SIZE) == trumaauth::KEY_SIZE) {
+        truma_acl.add_admin(key);
+      }
+      f.close();
+    }
+  }
   if (truma_acl.has_admin()) {
     Serial.printf("Truma ACL: %u admin key(s) configured.\n", (unsigned)truma_acl.admin_count());
   } else {
@@ -359,6 +373,26 @@ static void truma_auth_begin() {
       Serial.printf("Truma ACL: loaded %u persisted user(s).\n", (unsigned)truma_acl.user_count());
     }
   }
+}
+
+// Appends one claimed admin to TRUMA_ADMINS_FILE.
+static void truma_auth_append_claimed_admin(const uint8_t *pubkey) {
+  File f = SPIFFS.open(TRUMA_ADMINS_FILE, FILE_APPEND);
+  if (!f) return;
+  f.write(pubkey, trumaauth::KEY_SIZE);
+  f.close();
+}
+
+static trumapairing::PairingWindow truma_pairing;
+
+// Called once from setup(), after the ACL is loaded: opens the pairing
+// window only if there is no admin at all.
+static void truma_pairing_begin() {
+  if (truma_acl.has_admin()) return;
+  truma_pairing.open(millis(), esp_random());
+  Serial.printf("Truma ACL: NO ADMIN -- pairing open for %lu min, code %04lu (send DM \"claim %04lu\")\n",
+                (unsigned long)(trumapairing::WINDOW_MS / 60000), (unsigned long)truma_pairing.code(),
+                (unsigned long)truma_pairing.code());
 }
 
 static void truma_auth_save_users() {
@@ -669,6 +703,23 @@ protected:
     Serial.printf("(%s) MSG -> from %s\n", pkt->isRouteDirect() ? "DIRECT" : "FLOOD", from.name);
     Serial.printf("   %s\n", text);
 
+    {
+      auto claim = truma_pairing.try_claim(millis(), text);
+      if (claim == trumapairing::ClaimResult::Accepted) {
+        if (truma_acl.add_admin(from.id.pub_key)) {
+          truma_auth_append_claimed_admin(from.id.pub_key);
+          Serial.printf("   (pairing: %s is now ADMIN)\n", from.name);
+          uint32_t expected_ack, est_timeout;
+          sendMessage(from, getRTCClock()->getCurrentTime(), 0, "OK - you are now admin", expected_ack, est_timeout);
+        }
+        return;
+      }
+      if (claim == trumapairing::ClaimResult::WrongCode) {
+        Serial.printf("   (pairing: wrong code from %s)\n", from.name);
+        return;  // silent to sender
+      }
+    }
+
     if (strcmp(text, "clock sync") == 0) {  // special text command
       // ACL-gated: an unauthorized sender could otherwise move our clock
       // (wrong timestamps on reports; a clock set far back can make
@@ -891,6 +942,12 @@ public:
     // bypasses the ACL check by calling the dispatch logic directly with
     // an implicit admin level instead of truma_handle_command's pubkey
     // lookup.
+    if (strcmp(command, "truma resetadmins") == 0) {  // USB only, never over the mesh
+      SPIFFS.remove(TRUMA_ADMINS_FILE);
+      Serial.println("   claimed admins removed -- reboot; if no compiled-in admin remains, pairing opens");
+      return;
+    }
+
     char truma_reply[160];
     if (truma_handle_command_as_admin(command, truma_reply)) {
       Serial.printf("   %s\n", truma_reply);
@@ -1109,6 +1166,7 @@ void setup() {
 
   truma_clock_hint_restore(the_mesh.getRTCClock());  // before any advert/message is timestamped
   truma_auth_begin();
+  truma_pairing_begin();
   truma_lin_begin();
   truma_victron_begin();
 
@@ -1214,8 +1272,14 @@ void loop() {
     display.setCursor(0, 24);
     display.print(line);
 
-    snprintf(line, sizeof(line), "ACL admin+%u users",
-             (unsigned)truma_acl.user_count());
+    if (truma_pairing.is_open(millis())) {
+      truma_pairing.format_banner(millis(), line, sizeof(line));
+    } else if (!truma_acl.has_admin()) {
+      snprintf(line, sizeof(line), "ACL: NO ADMIN");
+    } else {
+      snprintf(line, sizeof(line), "ACL %u adm + %u usr",
+               (unsigned)truma_acl.admin_count(), (unsigned)truma_acl.user_count());
+    }
     display.setCursor(0, 36);
     display.print(line);
 
