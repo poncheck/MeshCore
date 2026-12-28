@@ -159,4 +159,62 @@ void parse_status_2(const uint8_t payload[8], Status2 *out) {
     out->unknown_byte_7 = payload[7];
 }
 
+const char *short_name(EnergyMode2 v) {
+    switch (v) {
+        case EnergyMode2::Gas: return "gas";
+        case EnergyMode2::Electricity: return "el";
+        case EnergyMode2::GasElectricity: return "gas+el";
+        default: return "?";
+    }
+}
+
+const char *short_name(VentMode v) {
+    switch (v) {
+        case VentMode::Off: return "off";
+        case VentMode::Eco: return "eco";
+        case VentMode::High: return "high";
+        case VentMode::Vent1: return "v1";
+        case VentMode::Vent2: return "v2";
+        case VentMode::Vent3: return "v3";
+        case VentMode::Vent4: return "v4";
+        case VentMode::Vent5: return "v5";
+        default: return "?";
+    }
+}
+
+const char *short_name(VentOrOperatingStatus v) {
+    switch (v) {
+        case VentOrOperatingStatus::Off: return "off";
+        case VentOrOperatingStatus::On: return "on";
+        case VentOrOperatingStatus::OnPlusAirvent: return "on+air";
+        case VentOrOperatingStatus::Airvent: return "air";
+        case VentOrOperatingStatus::Error: return "ERR";
+        case VentOrOperatingStatus::FatalError: return "FATAL";
+        default: return "?";
+    }
+}
+
+const char *short_name(CpPlusDisplayStatus v) {
+    switch (v) {
+        case CpPlusDisplayStatus::HeatingOn: return "heat";
+        case CpPlusDisplayStatus::StandbyAcOn: return "stby+ac";
+        case CpPlusDisplayStatus::StandbyAcOff: return "stby";
+        case CpPlusDisplayStatus::Error: return "ERR";
+        case CpPlusDisplayStatus::FatalError: return "FATAL";
+        case CpPlusDisplayStatus::BoilerOn: return "boil";
+        case CpPlusDisplayStatus::BoilerOff: return "boiloff";
+        default: return "?";
+    }
+}
+
+const char *short_name(HeatingStatus2 v) {
+    switch (v) {
+        case HeatingStatus2::Normal: return "ok";
+        case HeatingStatus2::Error: return "ERR";
+        case HeatingStatus2::FatalErrorMaybe: return "FATAL?";
+        case HeatingStatus2::NormalMaybe: return "ok?";
+        default: return "?";
+    }
+}
+
 } // namespace trumalivestatus

@@ -85,6 +85,11 @@ static bool truma_have_status = false;
 static trumalivestatus::CommandStatus truma_last_command_status;
 static trumalivestatus::Status1 truma_last_status1;
 static trumalivestatus::Status2 truma_last_status2;
+// Raw PID 0x22 byte[1]. Shown as hex instead of inetbox.py's mapping: on
+// this CP Plus 0xD0 (inetbox: "error") correlates with heating requested and
+// 0x50 (inetbox: "boiler on") with heating off -- 132/141 vs 37/39 samples
+// in logs/2026-12_lin_phase2_recovered.txt, confirmed live 2026-12-28.
+static uint8_t truma_last_display_raw = 0;
 static uint32_t truma_last_update_millis = 0;
 
 static void truma_lin_begin() {
@@ -115,6 +120,7 @@ static void truma_lin_poll() {
           truma_last_update_millis = millis();
         } else if (frame.pid == 0x22) {
           trumalivestatus::parse_status_2(frame.data, &truma_last_status2);
+          truma_last_display_raw = frame.data[1];
           truma_have_status = true;
           truma_last_update_millis = millis();
         }
@@ -172,8 +178,22 @@ static uint32_t truma_victron_last_report_millis = 0;
 static bool truma_victron_first_report_done = false;
 
 static bool truma_victron_configured = false;
-static trumavictronalert::LowVoltageLatch truma_shunt_voltage_latch;
-static trumavictronalert::LowVoltageLatch truma_solar_voltage_latch;
+// Battery alerts (sampled every TRUMA_VICTRON_POLL_INTERVAL_MS):
+//  - SoC from the SmartShunt is the primary signal (< 30 % for 2 polls,
+//    clears at 40 %);
+//  - voltage is a backup (< 11.8 V for 3 polls = 30 min, clears at 12.4 V),
+//    used for the SmartSolar always and for the SmartShunt when it reports
+//    no SoC. A single low sample is NOT an alert: on 2026-12-28 the Combi's
+//    start pulled the bus from 12.1 V to 11.5 V in 30 s at 85 % SoC.
+static trumavictronalert::LowVoltageLatch truma_shunt_soc_latch(
+    trumavictronalert::DEFAULT_LOW_SOC_PERCENT, trumavictronalert::DEFAULT_CLEAR_SOC_PERCENT,
+    trumavictronalert::DEFAULT_SOC_CONSECUTIVE);
+static trumavictronalert::LowVoltageLatch truma_shunt_voltage_latch(
+    trumavictronalert::DEFAULT_SUSTAINED_LOW_VOLTAGE, trumavictronalert::DEFAULT_CLEAR_VOLTAGE_THRESHOLD,
+    trumavictronalert::DEFAULT_VOLTAGE_CONSECUTIVE);
+static trumavictronalert::LowVoltageLatch truma_solar_voltage_latch(
+    trumavictronalert::DEFAULT_SUSTAINED_LOW_VOLTAGE, trumavictronalert::DEFAULT_CLEAR_VOLTAGE_THRESHOLD,
+    trumavictronalert::DEFAULT_VOLTAGE_CONSECUTIVE);
 static uint32_t truma_victron_last_poll_millis = 0;
 
 static void truma_victron_begin() {
@@ -251,14 +271,20 @@ static bool truma_victron_check_alert(char *alert_text, size_t alert_cap) {
   const auto &shunt = VictronScanner::getShunt();
   const auto &solar = VictronScanner::getSolar();
 
-  if (shunt.fresh && shunt.shunt.voltage.has_value() &&
-      truma_shunt_voltage_latch.update(*shunt.shunt.voltage)) {
-    snprintf(alert_text, alert_cap, "ALERT: SmartShunt battery low (%.2fV)", *shunt.shunt.voltage);
+  if (shunt.fresh && shunt.shunt.soc.has_value()) {
+    if (truma_shunt_soc_latch.update(*shunt.shunt.soc)) {
+      snprintf(alert_text, alert_cap, "ALERT: battery low, SoC %.0f%% (%.2fV)", *shunt.shunt.soc,
+               shunt.shunt.voltage.has_value() ? *shunt.shunt.voltage : 0.0f);
+      fired = true;
+    }
+  } else if (shunt.fresh && shunt.shunt.voltage.has_value() &&
+             truma_shunt_voltage_latch.update(*shunt.shunt.voltage)) {
+    snprintf(alert_text, alert_cap, "ALERT: SmartShunt battery low for 30 min (%.2fV)", *shunt.shunt.voltage);
     fired = true;
   }
   if (solar.fresh && solar.solar.battery_voltage.has_value() &&
       truma_solar_voltage_latch.update(*solar.solar.battery_voltage)) {
-    snprintf(alert_text, alert_cap, "ALERT: SmartSolar battery low (%.2fV)", *solar.solar.battery_voltage);
+    snprintf(alert_text, alert_cap, "ALERT: SmartSolar battery low for 30 min (%.2fV)", *solar.solar.battery_voltage);
     fired = true;
   }
   return fired;
@@ -422,12 +448,18 @@ static bool truma_dispatch_command(trumaauth::AccessLevel level, const char* com
       strcpy(reply, "no data yet (check wiring)");
     } else {
       uint32_t age_secs = (millis() - truma_last_update_millis) / 1000;
-      snprintf(reply, 160, "room %.1f/%.1fC water %.1f/%.1fC %.1fV (age %lus)",
+      using trumalivestatus::short_name;
+      snprintf(reply, 160, "room %.1f/%.1fC water %.1f/%.1fC %.1fV op=%s en=%s vent=%s disp=0x%02X st=%s (age %lus)",
                truma_last_status1.current_temp_room_celsius,
                truma_last_command_status.target_temp_room_celsius,
                truma_last_status1.current_temp_water_celsius,
                truma_last_command_status.target_temp_water_celsius,
                truma_last_status2.supply_voltage_volts,
+               short_name(truma_last_status1.vent_or_operating_status),
+               short_name(truma_last_command_status.energy_mode_2),
+               short_name(truma_last_command_status.vent_mode),
+               (unsigned)truma_last_display_raw,
+               short_name(truma_last_status2.heating_status_2),
                (unsigned long)age_secs);
     }
     return true;

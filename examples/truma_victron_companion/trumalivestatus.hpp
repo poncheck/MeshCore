@@ -94,4 +94,11 @@ struct Status2 {
 
 void parse_status_2(const uint8_t payload[8], Status2 *out);
 
+// --- Short names for status/chat output (<= 8 chars, never NULL) -------
+const char *short_name(EnergyMode2 v);
+const char *short_name(VentMode v);
+const char *short_name(VentOrOperatingStatus v);
+const char *short_name(CpPlusDisplayStatus v);
+const char *short_name(HeatingStatus2 v);
+
 } // namespace trumalivestatus
